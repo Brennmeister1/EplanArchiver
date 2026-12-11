@@ -1,0 +1,3 @@
+# SMTP-Passwort (verschlüsselt, nur für einen Benutzer/PC gültig)
+*.pwd
+*.log

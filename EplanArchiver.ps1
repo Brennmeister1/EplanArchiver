@@ -1,74 +1,114 @@
 ﻿# ============================================================================
-# EPLAN Projekt-/Benutzerliste
+# EPLAN Archiver - Projekte je Benutzer per E-Mail
 # ============================================================================
-# Durchsucht ein oder mehrere Verzeichnisse nach EPLAN-Projekten (.elk/.edb
-# und .zw1), liest die ProjectInfo.xml und sammelt Projektname + Benutzer-
-# E-Mail-Adressen. Die Properties werden über ihre ID gelesen -> funktioniert
-# für deutsche und englische Projekte gleichermaßen.
-#
-# Ergebnis: geordnete Listen als CSV (Excel-kompatibel, Trennzeichen ';').
-# Ausnahmen (Pfade und Projektnummern) werden in einer Textdatei gepflegt.
+# Durchsucht die eingestellten Verzeichnisse nach EPLAN-Projekten (.elk/.edb
+# und .zw1), liest die ProjectInfo.xml und verschickt per SMTP:
+#   - an jeden Benutzer (letzter Bearbeiter) eine Mail mit SEINEN Projekten,
+#     egal in welchem der durchsuchten Ordner sie liegen
+#   - eine Übersichtsmail mit ALLEN Projekten (Mail.OverviewTo)
 #
 # Es werden KEINE Projekte verschoben, kopiert oder verändert (nur Lesezugriff).
+# Alle Einstellungen: EplanArchiver.config.psd1 neben dem Skript.
 #
-# Version: 2.2
+# Version: 3.0
 # ============================================================================
 
 #Requires -Version 5.1
 
 [CmdletBinding()]
 param(
-    # Verzeichnis(se), in denen gesucht wird. Mehrere mit Komma oder ';' trennen.
-    [Alias('Pfad', 'SourcePath')]
-    [string[]]$SearchPath = @("C:\EPLAN_Projekte"),
+    # Einstellungsdatei. Leer = EplanArchiver.config.psd1 neben dem Skript.
+    [string]$ConfigFile = "",
 
-    # Ausgabeverzeichnis für Listen und Log
-    [string]$OutputPath = "C:\Temp",
+    # Suchpfad(e) statt der Einstellungsdatei. Mehrere mit Komma oder ';'.
+    [Alias('Pfad')]
+    [string[]]$SearchPath,
 
-    # Ausnahmeliste (Pfade und Projektnummern, eine Zeile pro Eintrag).
-    # Leer = EPLAN_Ausnahmen.txt neben dem Skript.
-    [string]$ExclusionFile = "",
+    # Auszunehmende Pfade statt der Einstellungsdatei
+    [Alias('Ausnehmen')]
+    [string[]]$ExcludePath,
 
-    # Dry-Run: nur anzeigen, keine CSV-Dateien schreiben
+    # Nur anzeigen: keine E-Mails senden, keine CSV-Datei schreiben
     [switch]$DryRun,
 
-    # Projekte ohne hinterlegte E-Mail-Adresse trotzdem aufführen
-    [bool]$IncludeProjectsWithoutEmail = $true,
+    # SMTP-Passwort abfragen und verschlüsselt speichern, dann beenden
+    [switch]$SetSmtpPassword,
 
-    # Pfad zu 7z.exe (für .zw1-Archive im 7z-Format). Leer = automatisch suchen.
-    [string]$SevenZipPath = ""
+    # Nur eine Testmail an diese Adresse senden (prüft den SMTP-Zugang), dann beenden
+    [string]$TestMail = ""
 )
 
 # ============================================================================
-# KONFIGURATION
+# EINSTELLUNGEN
 # ============================================================================
 
-# $PSScriptRoot ist in PS 5.1 in Parameter-Standardwerten noch leer -> hier auflösen
-if (-not $ExclusionFile) {
-    $ScriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
-    $ExclusionFile = Join-Path $ScriptDir "EPLAN_Ausnahmen.txt"
+$ScriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
+if (-not $ConfigFile) { $ConfigFile = Join-Path $ScriptDir "EplanArchiver.config.psd1" }
+
+if (-not (Test-Path -LiteralPath $ConfigFile)) {
+    Write-Host "Einstellungsdatei nicht gefunden: $ConfigFile" -ForegroundColor Red
+    return
 }
+try   { $Cfg = Import-PowerShellDataFile -LiteralPath $ConfigFile }
+catch { Write-Host "Einstellungsdatei '$ConfigFile' ist fehlerhaft: $($_.Exception.Message)" -ForegroundColor Red; return }
+
+# Relative Pfade gelten ab dem Skriptordner
+function Resolve-ScriptPath {
+    param([string]$Path)
+    if (-not $Path) { return "" }
+    if ([System.IO.Path]::IsPathRooted($Path)) { return $Path }
+    return Join-Path $ScriptDir $Path
+}
+
+# Mehrere Einträge per Komma (Array) oder ';'
+function Split-List {
+    param($Values)
+    return @($Values | ForEach-Object { "$_" -split ';' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+}
+
+# Unterbereich (Smtp, Mail) mit Standardwerten ergänzen
+function Merge-Section {
+    param([hashtable]$Defaults, $Values)
+    $Result = @{} + $Defaults
+    if ($Values -is [hashtable]) { foreach ($K in $Values.Keys) { $Result[$K] = $Values[$K] } }
+    return $Result
+}
+
+$OutputPath = if ($Cfg.OutputPath) { $Cfg.OutputPath } else { 'C:\Temp' }
 
 $Config = @{
-    # Mehrere Pfade per Komma (in der Konsole) oder ';' (z. B. Aufgabenplanung)
-    SearchPath                  = @($SearchPath | ForEach-Object { $_ -split ';' } |
-                                    ForEach-Object { $_.Trim() } | Where-Object { $_ })
-    ExclusionFile               = $ExclusionFile
-    DryRun                      = [bool]$DryRun
-    SevenZipPath                = $SevenZipPath
-    IncludeProjectsWithoutEmail = $IncludeProjectsWithoutEmail
+    SearchPath   = Split-List $(if ($PSBoundParameters.ContainsKey('SearchPath'))  { $SearchPath }  else { $Cfg.SearchPath })
+    ExcludePath  = Split-List $(if ($PSBoundParameters.ContainsKey('ExcludePath')) { $ExcludePath } else { $Cfg.ExcludePath })
+    SevenZipPath = Resolve-ScriptPath $Cfg.SevenZipPath
+    DryRun       = [bool]$DryRun
 
-    # Liste 1: eine Zeile pro Projekt, sortiert nach Projektname
-    CsvByProjectPath = Join-Path $OutputPath "EPLAN_Projekte_Benutzer.csv"
+    Smtp = Merge-Section @{
+        Server         = ''
+        Port           = 587
+        UseSsl         = $true
+        From           = ''
+        FromName       = 'EPLAN'
+        User           = ''
+        PasswordFile   = 'EplanArchiver.smtp.pwd'
+        Password       = ''
+        TimeoutSeconds = 60
+    } $Cfg.Smtp
 
-    # Liste 2: eine Zeile pro E-Mail mit allen zugehörigen Projekten
-    CsvByUserPath    = Join-Path $OutputPath "EPLAN_Benutzer_Projekte.csv"
+    Mail = Merge-Section @{
+        Subject         = 'Ihre EPLAN-Projekte ({Anzahl})'
+        Greeting        = 'Hallo {Name},'
+        Intro           = 'folgende EPLAN-Projekte wurden zuletzt von Ihnen bearbeitet:'
+        Closing         = 'Diese E-Mail wurde automatisch erstellt.'
+        RedirectTo      = ''
+        OverviewTo      = @()
+        OverviewSubject = 'EPLAN-Projekte - Übersicht vom {Datum}'
+    } $Cfg.Mail
 
-    # Liste 3: alles, was über die Ausnahmeliste übersprungen wurde
-    CsvExcludedPath  = Join-Path $OutputPath "EPLAN_Ausgenommen.csv"
-
-    LogPath          = Join-Path $OutputPath "EPLAN_Archiver.log"
+    CsvPath = Join-Path $OutputPath "EPLAN_Projekte.csv"
+    LogPath = Join-Path $OutputPath "EPLAN_Archiver.log"
 }
+$Config.Smtp.PasswordFile = Resolve-ScriptPath $Config.Smtp.PasswordFile
+$Config.Mail.OverviewTo   = Split-List $Config.Mail.OverviewTo
 
 # Dateinamen der Projektinfo (beide Schreibweisen werden akzeptiert)
 $InfoFileNames = @('ProjectInfo.xml', 'ProjektInfo.xml')
@@ -77,74 +117,32 @@ $InfoFileNames = @('ProjectInfo.xml', 'ProjektInfo.xml')
 $PropId = @{
     EditorName   = '3011'   # Letzter Bearbeiter: Name        / Last editor: Name
     EditorEmail  = '3013'   # Letzter Bearbeiter: E-Mail      / Last editor: E-mail
-    ProjectPath  = '10009'  # Projektname (vollständig)       / Project name (full)
-    Creator      = '10020'  # Ersteller                       / Creator
-    CreationDate = '10021'  # Erstellungsdatum                / Creation date
     EditorLogin  = '10022'  # Letzter Bearbeiter: Anmeldename / Last editor: Sign-in name
     ModDate      = '10023'  # Änderungsdatum                  / Modification date
 }
-
-# Vorlage für eine neue Ausnahmeliste
-$ExclusionTemplate = @'
-# ============================================================================
-# EPLAN Ausnahmeliste
-# ============================================================================
-# Eine Ausnahme pro Zeile. Leere Zeilen und Zeilen mit # werden ignoriert.
-#
-# PFADE (alles, was einen \ oder / enthält):
-#   Der Ordner und alle Unterordner werden komplett übersprungen.
-#   Platzhalter * und ? sind erlaubt.
-#     J:\EPLAN\Projects\Prod\TestProjects
-#     J:\EPLAN\Projects\*\Archiv
-#     \\server\freigabe\EPLAN\Alt
-#
-# PROJEKTNUMMERN (alles ohne \ oder /):
-#   Wird mit dem Projektnamen (Dateiname ohne .elk/.zw1) verglichen,
-#   Groß-/Kleinschreibung egal. Platzhalter * und ? sind erlaubt.
-#     K998Y72
-#     K998*
-#     Neues Projekt*
-# ============================================================================
-
-'@
 
 # ============================================================================
 # HILFSFUNKTIONEN
 # ============================================================================
 
 function Write-LogMessage {
-    param(
-        [string]$Message,
-        [string]$Level = "INFO"
-    )
+    param([string]$Message, [string]$Level = "INFO")
 
-    $TimeStamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
-    $LogEntry  = "[$TimeStamp] [$Level] $Message"
-
+    $LogEntry = "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] [$Level] $Message"
     switch ($Level) {
         "ERROR" { Write-Host $LogEntry -ForegroundColor Red }
         "WARN"  { Write-Host $LogEntry -ForegroundColor Yellow }
         "SKIP"  { Write-Host $LogEntry -ForegroundColor DarkGray }
         default { Write-Host $LogEntry -ForegroundColor Green }
     }
-
-    try {
-        Add-Content -Path $Config.LogPath -Value $LogEntry -Encoding UTF8
-    }
-    catch {
-        Write-Host "Fehler beim Schreiben in Log-Datei: $_" -ForegroundColor Red
-    }
+    try   { Add-Content -Path $Config.LogPath -Value $LogEntry -Encoding UTF8 }
+    catch { Write-Host "Fehler beim Schreiben in Log-Datei: $_" -ForegroundColor Red }
 }
 
-function Initialize-Directories {
-    $Ok = $true
-    foreach ($P in $Config.SearchPath) {
-        if (-not (Test-Path -LiteralPath $P -PathType Container)) {
-            Write-LogMessage "FEHLER: Suchpfad '$P' existiert nicht!" "ERROR"
-            $Ok = $false
-        }
-    }
-    return $Ok
+function Format-Date {
+    param($Date)
+    if ($Date) { return $Date.ToString('dd.MM.yyyy HH:mm') }
+    return ""
 }
 
 # Normalisiert einen Pfad für Vergleiche (Trennzeichen, kein abschließendes \)
@@ -153,38 +151,7 @@ function Format-PathKey {
     return ($Path -replace '[\\/]+', '\').TrimEnd('\')
 }
 
-# Liest die Ausnahmeliste; legt eine Vorlage an, falls sie nicht existiert
-function Read-Exclusions {
-    $Result = @{ Paths = @(); Projects = @() }
-
-    if (-not $Config.ExclusionFile) { return $Result }
-
-    if (-not (Test-Path -LiteralPath $Config.ExclusionFile)) {
-        try {
-            Set-Content -LiteralPath $Config.ExclusionFile -Value $ExclusionTemplate -Encoding UTF8
-            Write-LogMessage "Ausnahmeliste nicht gefunden - Vorlage angelegt: $($Config.ExclusionFile)" "WARN"
-        }
-        catch {
-            Write-LogMessage "Ausnahmeliste '$($Config.ExclusionFile)' fehlt und konnte nicht angelegt werden: $_" "WARN"
-        }
-        return $Result
-    }
-
-    foreach ($Line in Get-Content -LiteralPath $Config.ExclusionFile -Encoding UTF8) {
-        $Entry = $Line.Trim()
-        if (-not $Entry -or $Entry.StartsWith('#')) { continue }
-
-        if ($Entry -match '[\\/]') { $Result.Paths    += (Format-PathKey $Entry) }
-        else                       { $Result.Projects += $Entry }
-    }
-
-    Write-LogMessage "Ausnahmeliste: $($Result.Paths.Count) Pfad(e), $($Result.Projects.Count) Projektnummer(n) - $($Config.ExclusionFile)"
-    foreach ($P in $Result.Paths)    { Write-LogMessage "  Pfad ausgenommen:    $P" }
-    foreach ($P in $Result.Projects) { Write-LogMessage "  Projekt ausgenommen: $P" }
-    return $Result
-}
-
-# Prüft, ob ein Pfad (Ordner oder Datei) unter eine Pfad-Ausnahme fällt.
+# Prüft, ob ein Ordner unter einen ausgenommenen Pfad fällt (Platzhalter * ? erlaubt).
 # Liefert die greifende Regel oder $null.
 function Test-PathExcluded {
     param([string]$Path, [string[]]$Rules)
@@ -192,7 +159,6 @@ function Test-PathExcluded {
     $Key = Format-PathKey $Path
     foreach ($Rule in $Rules) {
         if ($Rule -match '[\*\?]') {
-            # Platzhalter: der Pfad selbst oder ein übergeordneter Ordner passt
             if ($Key -like $Rule -or $Key -like "$Rule\*") { return $Rule }
         }
         elseif ($Key -eq $Rule -or $Key.StartsWith("$Rule\", [System.StringComparison]::OrdinalIgnoreCase)) {
@@ -202,31 +168,9 @@ function Test-PathExcluded {
     return $null
 }
 
-# Prüft, ob ein Projektname unter eine Projektnummer-Ausnahme fällt
-function Test-ProjectExcluded {
-    param([string]$ProjectName, [string[]]$Rules)
-
-    foreach ($Rule in $Rules) {
-        if ($ProjectName -like $Rule) { return $Rule }
-    }
-    return $null
-}
-
-function ConvertFrom-UnixTimestamp {
-    param([string]$UnixTimestamp)
-
-    try {
-        # EPLAN speichert UTC -> in lokale Zeit umrechnen
-        return [DateTimeOffset]::FromUnixTimeSeconds([long]$UnixTimestamp).LocalDateTime
-    }
-    catch {
-        return $null
-    }
-}
-
 # Liest den Wert einer Property über ihre ID (index="0").
 # Bewusst per Regex statt XML-Parser: robust gegen nicht wohlgeformte Inhalte
-# (z. B. unmaskierte "<1100>"-Werte) und unabhängig von der Sprache.
+# und unabhängig von der Sprache.
 function Get-PropValue {
     param([string]$Text, [string]$Id)
 
@@ -238,33 +182,31 @@ function Get-PropValue {
     return ""
 }
 
-# Wertet den Inhalt einer ProjectInfo.xml aus
 function Get-ProjectInfoFromText {
     param([string]$Text)
 
     if ($Text -notmatch '<Property\b') { throw "Keine EPLAN-Properties in der Datei gefunden" }
 
-    $Created  = Get-PropValue $Text $PropId.CreationDate
     $Modified = Get-PropValue $Text $PropId.ModDate
-
+    $ModDate  = $null
+    if ($Modified) {
+        # EPLAN speichert Unix-Zeit in UTC -> lokale Zeit
+        try { $ModDate = [DateTimeOffset]::FromUnixTimeSeconds([long]$Modified).LocalDateTime } catch { }
+    }
     return @{
         EditorName       = Get-PropValue $Text $PropId.EditorName
         EditorEmail      = (Get-PropValue $Text $PropId.EditorEmail).ToLowerInvariant()
         EditorLogin      = Get-PropValue $Text $PropId.EditorLogin
-        Creator          = Get-PropValue $Text $PropId.Creator
-        ProjectPath      = Get-PropValue $Text $PropId.ProjectPath
-        CreationDate     = if ($Created)  { ConvertFrom-UnixTimestamp $Created }  else { $null }
-        ModificationDate = if ($Modified) { ConvertFrom-UnixTimestamp $Modified } else { $null }
+        ModificationDate = $ModDate
     }
 }
 
-# Liest eine Datei als Text (Encoding per BOM erkannt, sonst UTF-8)
 function Read-InfoFile {
     param([string]$Path)
     return [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8)
 }
 
-# Sucht 7z.exe: Parameter -> Programme -> PATH
+# Sucht 7z.exe: Einstellung -> Programme -> PATH
 function Find-SevenZip {
     $Candidates = @(
         $Config.SevenZipPath,
@@ -320,7 +262,7 @@ function Read-InfoFrom7z {
     param([string]$ArchivePath)
 
     if (-not $Script:SevenZipExe) {
-        throw "7z-Archiv, aber 7-Zip wurde nicht gefunden (Parameter -SevenZipPath angeben)"
+        throw "7z-Archiv, aber 7-Zip wurde nicht gefunden (SevenZipPath in der Einstellungsdatei angeben)"
     }
 
     $Tmp = Join-Path ([System.IO.Path]::GetTempPath()) "EPLAN_Info_$([guid]::NewGuid())"
@@ -342,7 +284,6 @@ function Read-InfoFrom7z {
     }
 }
 
-# Liest die ProjectInfo.xml aus einem .zw1-Archiv (7z oder ZIP)
 function Read-InfoFromArchive {
     param([string]$ArchivePath)
 
@@ -354,14 +295,14 @@ function Read-InfoFromArchive {
 }
 
 # ============================================================================
-# HAUPTFUNKTIONEN
+# PROJEKTE SUCHEN
 # ============================================================================
 
 # Durchläuft die Verzeichnisse selbst, damit ausgenommene Ordner gar nicht
 # erst betreten werden (wichtig bei großen Netzlaufwerken). In .edb-Ordner
 # wird ebenfalls nicht hineingesucht.
 function Get-EplanFiles {
-    param([string]$Root, $Exclusions, $Excluded)
+    param([string]$Root, [string[]]$Rules)
 
     $Files = New-Object System.Collections.Generic.List[System.IO.FileInfo]
     $Stack = New-Object System.Collections.Generic.Stack[System.IO.DirectoryInfo]
@@ -370,10 +311,9 @@ function Get-EplanFiles {
     while ($Stack.Count -gt 0) {
         $Dir = $Stack.Pop()
 
-        $Rule = Test-PathExcluded $Dir.FullName $Exclusions.Paths
+        $Rule = Test-PathExcluded $Dir.FullName $Rules
         if ($Rule) {
-            Write-LogMessage "Ordner übersprungen (Ausnahme '$Rule'): $($Dir.FullName)" "SKIP"
-            $Excluded.Add([PSCustomObject]@{ 'Projektname' = ""; 'Pfad' = $Dir.FullName; 'Art' = "Ordner"; 'Regel' = $Rule })
+            Write-LogMessage "Ordner übersprungen (ausgenommen '$Rule'): $($Dir.FullName)" "SKIP"
             continue
         }
 
@@ -395,245 +335,389 @@ function Get-EplanFiles {
 function Read-EplanProject {
     param([System.IO.FileInfo]$File)
 
-    $ProjectName = [System.IO.Path]::GetFileNameWithoutExtension($File.Name)
-    $Type        = if ($File.Extension -eq '.zw1') { "Archiv" } else { "Projekt" }
-    $Result      = @{ ProjectName = $ProjectName; Type = $Type; Path = $File.FullName; Info = $null; Error = "" }
+    $Name = [System.IO.Path]::GetFileNameWithoutExtension($File.Name)
+    $Type = if ($File.Extension -eq '.zw1') { "Archiv" } else { "Projekt" }
+    $P    = [PSCustomObject]@{
+        Projekt = $Name; Typ = $Type; Pfad = $File.FullName
+        Name = ""; Email = ""; Anmeldename = ""; Geaendert = $File.LastWriteTime; Hinweis = ""
+    }
 
     try {
         if ($Type -eq "Projekt") {
-            $EdbDir  = Join-Path $File.Directory.FullName "$ProjectName.edb"
-            $XmlPath = $InfoFileNames |
-                ForEach-Object { Join-Path $EdbDir $_ } |
-                Where-Object { Test-Path -LiteralPath $_ } |
-                Select-Object -First 1
-
-            if (-not $XmlPath) {
-                $Result.Error = "ProjectInfo.xml fehlt"
-                Write-LogMessage "ProjectInfo.xml nicht gefunden für '$ProjectName' in $EdbDir" "WARN"
-                return $Result
-            }
+            $EdbDir  = Join-Path $File.Directory.FullName "$Name.edb"
+            $XmlPath = $InfoFileNames | ForEach-Object { Join-Path $EdbDir $_ } |
+                Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+            if (-not $XmlPath) { throw "ProjectInfo.xml fehlt" }
             $Text = Read-InfoFile $XmlPath
         }
         else {
             $Text = Read-InfoFromArchive $File.FullName
-            if (-not $Text) {
-                $Result.Error = "ProjectInfo.xml fehlt im Archiv"
-                Write-LogMessage "ProjectInfo.xml nicht im Archiv '$ProjectName' gefunden" "WARN"
-                return $Result
-            }
+            if (-not $Text) { throw "ProjectInfo.xml fehlt im Archiv" }
         }
 
-        $Result.Info = Get-ProjectInfoFromText $Text
-        Write-LogMessage "$Type '$ProjectName': $($Result.Info.EditorName) <$($Result.Info.EditorEmail)>"
+        $Info          = Get-ProjectInfoFromText $Text
+        $P.Name        = $Info.EditorName
+        $P.Email       = $Info.EditorEmail
+        $P.Anmeldename = $Info.EditorLogin
+        if ($Info.ModificationDate) { $P.Geaendert = $Info.ModificationDate }
+        if (-not $P.Email) { $P.Hinweis = "Keine E-Mail hinterlegt" }
+        Write-LogMessage "$Type '$Name': $($P.Name) <$($P.Email)>"
     }
     catch {
-        $Result.Error = $_.Exception.Message
-        Write-LogMessage "$Type '$($File.FullName)' nicht lesbar: $($_.Exception.Message)" "WARN"
+        $P.Hinweis = $_.Exception.Message
+        Write-LogMessage "$Type '$($File.FullName)': $($_.Exception.Message)" "WARN"
     }
-    return $Result
+    return $P
 }
 
 function Find-EplanProjects {
-    param($Exclusions, $Excluded)
+    $Rules = @($Config.ExcludePath | ForEach-Object { Format-PathKey $_ })
+    foreach ($R in $Rules) {
+        # Tippfehler früh erkennen: ein ausgenommener Pfad ohne Platzhalter sollte existieren
+        if ($R -notmatch '[\*\?]' -and -not (Test-Path -LiteralPath $R)) {
+            Write-LogMessage "Ausgenommener Pfad existiert nicht (Tippfehler?): $R" "WARN"
+        }
+    }
 
     $Results = New-Object System.Collections.Generic.List[object]
     $Seen    = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
 
     foreach ($Root in $Config.SearchPath) {
-        Write-LogMessage "Durchsuche Verzeichnis: $Root"
-
-        foreach ($File in (Get-EplanFiles -Root $Root -Exclusions $Exclusions -Excluded $Excluded)) {
-            if (-not $Seen.Add($File.FullName)) { continue }   # bei überlappenden Suchpfaden
-
-            $ProjectName = [System.IO.Path]::GetFileNameWithoutExtension($File.Name)
-
-            # Einzelne Datei per Pfad ausgenommen?
-            $Rule = Test-PathExcluded $File.FullName $Exclusions.Paths
-            if (-not $Rule) { $Rule = Test-ProjectExcluded $ProjectName $Exclusions.Projects }
-            if ($Rule) {
-                Write-LogMessage "Projekt übersprungen (Ausnahme '$Rule'): $($File.FullName)" "SKIP"
-                $Excluded.Add([PSCustomObject]@{ 'Projektname' = $ProjectName; 'Pfad' = $File.FullName; 'Art' = "Projekt"; 'Regel' = $Rule })
-                continue
-            }
-
-            $Results.Add((Read-EplanProject $File))
+        if (-not (Test-Path -LiteralPath $Root -PathType Container)) {
+            Write-LogMessage "Suchpfad existiert nicht: $Root" "ERROR"
+            continue
+        }
+        Write-LogMessage "Durchsuche: $Root"
+        foreach ($File in (Get-EplanFiles -Root $Root -Rules $Rules)) {
+            if ($Seen.Add($File.FullName)) { $Results.Add((Read-EplanProject $File)) }   # überlappende Suchpfade
         }
     }
-
-    Write-LogMessage "Gefunden: $($Results.Count) Projekte/Archive, $($Excluded.Count) Ausnahme(n) übersprungen"
     return $Results
 }
 
-function Format-Date {
-    param($Date)
-    if ($Date) { return $Date.ToString('dd.MM.yyyy HH:mm') }
-    return ""
+# ============================================================================
+# E-MAIL
+# ============================================================================
+
+function Format-MailText {
+    param([string]$Text, [hashtable]$Values)
+    foreach ($K in $Values.Keys) { $Text = $Text.Replace("{$K}", [string]$Values[$K]) }
+    return $Text
 }
 
-# Liste 1: eine Zeile pro Projekt, sortiert nach Projektname
-function New-ProjectUserList {
-    param($Projects)
+# Text -> HTML (maskiert, Zeilenumbrüche bleiben erhalten)
+function ConvertTo-HtmlText {
+    param([string]$Text)
+    return ([System.Net.WebUtility]::HtmlEncode($Text) -replace "\r?\n", "<br>")
+}
 
-    $Rows = foreach ($P in $Projects) {
-        $I = $P.Info
-        if (-not $Config.IncludeProjectsWithoutEmail -and (-not $I -or -not $I.EditorEmail)) { continue }
+function New-HtmlTable {
+    param([string[]]$Header, $Rows)
 
-        $Hint = $P.Error
-        if (-not $Hint -and -not $I.EditorEmail) { $Hint = "Keine E-Mail hinterlegt" }
+    $Th = '<th style="text-align:left;padding:4px 10px;border-bottom:2px solid #999;background:#f0f0f0">'
+    $Td = '<td style="padding:4px 10px;border-bottom:1px solid #ddd;vertical-align:top">'
+    $Sb = New-Object System.Text.StringBuilder
+    [void]$Sb.Append('<table style="border-collapse:collapse;font-family:Segoe UI,Arial,sans-serif;font-size:10pt"><tr>')
+    foreach ($H in $Header) { [void]$Sb.Append($Th + (ConvertTo-HtmlText $H) + '</th>') }
+    [void]$Sb.Append('</tr>')
+    foreach ($R in $Rows) {
+        [void]$Sb.Append('<tr>')
+        foreach ($C in $R) { [void]$Sb.Append($Td + (ConvertTo-HtmlText ([string]$C)) + '</td>') }
+        [void]$Sb.Append('</tr>')
+    }
+    [void]$Sb.Append('</table>')
+    return $Sb.ToString()
+}
 
-        [PSCustomObject]@{
-            'Projektname'        = $P.ProjectName
-            'Letzter Bearbeiter' = if ($I) { $I.EditorName }  else { "" }
-            'E-Mail'             = if ($I) { $I.EditorEmail } else { "" }
-            'Anmeldename'        = if ($I) { $I.EditorLogin } else { "" }
-            'Ersteller'          = if ($I) { $I.Creator }     else { "" }
-            'Erstellt'           = if ($I) { Format-Date $I.CreationDate }     else { "" }
-            'Letzte Änderung'    = if ($I) { Format-Date $I.ModificationDate } else { "" }
-            'Typ'                = $P.Type
-            'Pfad'               = $P.Path
-            'Hinweis'            = $Hint
-        }
+function New-HtmlMail {
+    param([string[]]$Paragraphs, [string]$TableHtml = "", [string]$Footer = "")
+
+    $Body = foreach ($P in $Paragraphs) { if ($P) { "<p>$(ConvertTo-HtmlText $P)</p>" } }
+    $Foot = if ($Footer) { "<p style=""color:#777;font-size:9pt"">$(ConvertTo-HtmlText $Footer)</p>" } else { "" }
+    return "<html><body style=""font-family:Segoe UI,Arial,sans-serif;font-size:10pt"">" +
+           ($Body -join '') + $TableHtml + $Foot + "</body></html>"
+}
+
+# Vollständige Fehlermeldung inkl. innerer Ausnahmen (SmtpClient verpackt die Ursache)
+function Get-ErrorText {
+    param($Exception)
+    if ($Exception -is [System.Management.Automation.MethodInvocationException] -and $Exception.InnerException) {
+        $Exception = $Exception.InnerException
+    }
+    $Parts = @()
+    while ($Exception) {
+        if ($Parts -notcontains $Exception.Message) { $Parts += $Exception.Message }
+        $Exception = $Exception.InnerException
+    }
+    return ($Parts -join ' -> ')
+}
+
+function Test-MailAddress {
+    param([string]$Address)
+    try   { return ((New-Object System.Net.Mail.MailAddress($Address)).Address -eq $Address.Trim()) }
+    catch { return $false }
+}
+
+# Prüft die SMTP-Einstellungen und lädt das Passwort. $true = es kann gesendet werden.
+function Initialize-Smtp {
+    $S = $Config.Smtp
+    $Script:SmtpCredential = $null
+
+    if (-not $S.Server) { Write-LogMessage "SMTP: kein Server eingestellt (Smtp.Server)" "ERROR"; return $false }
+    if (-not (Test-MailAddress $S.From)) {
+        Write-LogMessage "SMTP: ungültige oder fehlende Absenderadresse (Smtp.From): '$($S.From)'" "ERROR"; return $false
+    }
+    if ([int]$S.Port -eq 465) {
+        Write-LogMessage "SMTP: Port 465 (implizites SSL) wird nicht unterstützt - bitte Port 587 mit UseSsl = `$true verwenden" "WARN"
     }
 
-    return @($Rows | Sort-Object 'Projektname', 'Pfad')
-}
-
-# Liste 2: eine Zeile pro E-Mail mit allen zugehörigen Projekten
-function New-UserProjectList {
-    param($ProjectRows)
-
-    $ProjectRows |
-        Where-Object { $_.'E-Mail' } |
-        Group-Object 'E-Mail' |
-        Sort-Object Name |
-        ForEach-Object {
-            $Names = @($_.Group | Select-Object -ExpandProperty 'Projektname' | Sort-Object -Unique)
-            $User  = ($_.Group | Where-Object { $_.'Letzter Bearbeiter' } | Select-Object -First 1).'Letzter Bearbeiter'
-            [PSCustomObject]@{
-                'E-Mail'   = $_.Name
-                'Name'     = $User
-                'Anzahl'   = $Names.Count
-                'Projekte' = ($Names -join ', ')
+    if ($S.User) {
+        if ($S.PasswordFile -and (Test-Path -LiteralPath $S.PasswordFile)) {
+            try {
+                $Secure = ConvertTo-SecureString -String (Get-Content -LiteralPath $S.PasswordFile -Raw).Trim()
+                $Script:SmtpCredential = New-Object System.Net.NetworkCredential($S.User, $Secure)
+            }
+            catch {
+                Write-LogMessage ("SMTP: Passwortdatei '$($S.PasswordFile)' nicht lesbar (nur der Windows-Benutzer, " +
+                    "der sie angelegt hat, kann sie lesen). Neu anlegen mit -SetSmtpPassword.") "ERROR"
+                return $false
             }
         }
+        elseif ($S.Password) {
+            $Script:SmtpCredential = New-Object System.Net.NetworkCredential($S.User, [string]$S.Password)
+        }
+        else {
+            Write-LogMessage "SMTP: Benutzer '$($S.User)' eingestellt, aber kein Passwort (-SetSmtpPassword oder Smtp.Password)" "ERROR"
+            return $false
+        }
+    }
+
+    # PS 5.1 / .NET Framework bietet TLS 1.2 nicht immer von selbst an
+    [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor
+        [System.Net.SecurityProtocolType]::Tls12
+
+    $Auth = if ($S.User) { "Anmeldung als $($S.User)" } else { "ohne Anmeldung" }
+    Write-LogMessage "SMTP: $($S.Server):$($S.Port), TLS: $($S.UseSsl), $Auth, Absender: $($S.From)"
+    return $true
 }
 
-function Export-List {
-    param($Rows, [string]$Path)
+function Send-EplanMail {
+    param([string[]]$To, [string]$Subject, [string]$HtmlBody, [string[]]$Attachments = @())
+
+    $S      = $Config.Smtp
+    $Utf8   = [System.Text.Encoding]::UTF8
+    $Msg    = New-Object System.Net.Mail.MailMessage
+    $Client = $null
+    try {
+        $Msg.From = New-Object System.Net.Mail.MailAddress($S.From, $S.FromName, $Utf8)
+        foreach ($A in $To) { if ($A) { $Msg.To.Add($A) } }
+        $Msg.Subject         = $Subject
+        $Msg.SubjectEncoding = $Utf8
+        $Msg.Body            = $HtmlBody
+        $Msg.BodyEncoding    = $Utf8
+        $Msg.IsBodyHtml      = $true
+        foreach ($F in $Attachments) {
+            if ($F -and (Test-Path -LiteralPath $F)) { $Msg.Attachments.Add((New-Object System.Net.Mail.Attachment($F))) }
+        }
+
+        $Client           = New-Object System.Net.Mail.SmtpClient($S.Server, [int]$S.Port)
+        $Client.EnableSsl = [bool]$S.UseSsl
+        $Client.Timeout   = [int]$S.TimeoutSeconds * 1000
+        if ($Script:SmtpCredential) {
+            $Client.UseDefaultCredentials = $false
+            $Client.Credentials           = $Script:SmtpCredential
+        }
+        $Client.Send($Msg)
+    }
+    finally {
+        $Msg.Dispose()
+        if ($Client) { $Client.Dispose() }
+    }
+}
+
+# Sendet oder protokolliert eine Mail. Liefert "Gesendet", "Fehler: ..." oder "Dry-Run".
+function Invoke-Mail {
+    param([string[]]$To, [string]$Subject, [string]$HtmlBody, [string[]]$Attachments = @(), [string]$What)
 
     if ($Config.DryRun) {
-        Write-LogMessage "[DRY-RUN] Würde $(@($Rows).Count) Zeile(n) schreiben: $Path"
-        return
+        Write-LogMessage "[DRY-RUN] $What an $($To -join ', '): $Subject"
+        return "Dry-Run"
     }
-    if (-not $Rows) {
-        # Leere Liste trotzdem schreiben, damit keine veralteten Daten liegen bleiben
-        Set-Content -Path $Path -Value "" -Encoding UTF8
-        Write-LogMessage "Liste leer: $Path" "WARN"
-        return
+    try {
+        Send-EplanMail -To $To -Subject $Subject -HtmlBody $HtmlBody -Attachments $Attachments
+        Write-LogMessage "$What gesendet an $($To -join ', ')"
+        return "Gesendet"
     }
-    $Rows | Export-Csv -Path $Path -Delimiter ';' -Encoding UTF8 -NoTypeInformation
-    Write-LogMessage "Liste erstellt: $Path"
+    catch {
+        $Err = Get-ErrorText $_.Exception
+        Write-LogMessage "$What an $($To -join ', ') fehlgeschlagen: $Err" "ERROR"
+        return "Fehler: $Err"
+    }
+}
+
+# Eine Mail pro Benutzer mit allen seinen Projekten (über alle Suchpfade).
+# Liefert eine Zeile pro Benutzer mit dem Versandstatus.
+function Send-UserMails {
+    param($Projects)
+
+    $Redirect = $Config.Mail.RedirectTo
+    if ($Redirect) { Write-LogMessage "TESTBETRIEB: alle Benutzer-Mails gehen an $Redirect (Mail.RedirectTo)" "WARN" }
+
+    $Groups = $Projects | Where-Object { $_.Email } | Group-Object Email | Sort-Object Name
+    foreach ($G in $Groups) {
+        $List   = @($G.Group | Sort-Object Projekt, Pfad)
+        $Name   = ($List | Where-Object { $_.Name } | Select-Object -First 1).Name
+        if (-not $Name) { $Name = $G.Name }
+        $Values = @{ Name = $Name; Anzahl = $List.Count; Datum = (Get-Date).ToString('dd.MM.yyyy') }
+
+        $Rows  = @(foreach ($P in $List) { , @($P.Projekt, (Format-Date $P.Geaendert), $P.Typ, $P.Pfad) })
+        $Table = New-HtmlTable -Header 'Projekt', 'Letzte Änderung', 'Typ', 'Pfad' -Rows $Rows
+        $Body  = New-HtmlMail -Paragraphs @(
+                     (Format-MailText $Config.Mail.Greeting $Values),
+                     (Format-MailText $Config.Mail.Intro $Values)
+                 ) -TableHtml $Table -Footer (Format-MailText $Config.Mail.Closing $Values)
+        $Subject = Format-MailText $Config.Mail.Subject $Values
+
+        if (-not (Test-MailAddress $G.Name)) {
+            Write-LogMessage "Ungültige E-Mail-Adresse '$($G.Name)' - keine Mail" "WARN"
+            $Status = "Ungültige Adresse"
+        }
+        elseif ($Redirect) {
+            $Status = Invoke-Mail -To $Redirect -Subject "[TEST an $($G.Name)] $Subject" -HtmlBody $Body -What "Mail ($($List.Count) Projekte)"
+        }
+        else {
+            $Status = Invoke-Mail -To $G.Name -Subject $Subject -HtmlBody $Body -What "Mail ($($List.Count) Projekte)"
+        }
+
+        [PSCustomObject]@{ Email = $G.Name; Name = $Name; Anzahl = $List.Count; Status = $Status }
+    }
+}
+
+# Eine Übersichtsmail mit allen Projekten, gruppiert nach Benutzer
+function Send-Overview {
+    param($Projects, $Sent)
+
+    $Values = @{ Datum = (Get-Date).ToString('dd.MM.yyyy'); Anzahl = @($Projects).Count }
+
+    $SentRows = @(foreach ($R in $Sent) { , @($R.Email, $R.Name, $R.Anzahl, $R.Status) })
+    $ProjRows = @(foreach ($P in ($Projects | Sort-Object { if ($_.Email) { 0 } else { 1 } }, Email, Projekt)) {
+        , @($(if ($P.Email) { $P.Email } else { '(keine)' }), $P.Name, $P.Projekt, (Format-Date $P.Geaendert), $P.Typ, $P.Pfad, $P.Hinweis)
+    })
+
+    $Table = "<h3>Mails an die Benutzer</h3>" +
+             (New-HtmlTable -Header 'E-Mail', 'Name', 'Projekte', 'Status' -Rows $SentRows) +
+             "<h3>Alle Projekte</h3>" +
+             (New-HtmlTable -Header 'E-Mail', 'Name', 'Projekt', 'Letzte Änderung', 'Typ', 'Pfad', 'Hinweis' -Rows $ProjRows)
+
+    $Body = New-HtmlMail -Paragraphs @(
+        ("Durchsucht: $($Config.SearchPath -join '; ')" +
+         $(if ($Config.ExcludePath) { "`nAusgenommen: $($Config.ExcludePath -join '; ')" } else { "" })),
+        "Projekte: $(@($Projects).Count), Benutzer: $(@($Sent).Count), ohne E-Mail: $(@($Projects | Where-Object { -not $_.Email }).Count)"
+    ) -TableHtml $Table -Footer "Liste auch als CSV im Anhang."
+
+    [void](Invoke-Mail -To $Config.Mail.OverviewTo -Subject (Format-MailText $Config.Mail.OverviewSubject $Values) `
+        -HtmlBody $Body -Attachments @($Config.CsvPath) -What "Übersicht")
+}
+
+# -SetSmtpPassword: Passwort abfragen und verschlüsselt speichern
+function Save-SmtpPassword {
+    $File   = $Config.Smtp.PasswordFile
+    $Secure = Read-Host "SMTP-Passwort für '$($Config.Smtp.User)' ($($Config.Smtp.Server))" -AsSecureString
+    if ($Secure.Length -eq 0) { Write-Host "Kein Passwort eingegeben - nichts gespeichert." -ForegroundColor Yellow; return }
+
+    ConvertFrom-SecureString -SecureString $Secure | Set-Content -LiteralPath $File -Encoding ASCII
+    Write-Host "Passwort verschlüsselt gespeichert: $File" -ForegroundColor Green
+    Write-Host "Lesbar nur für $env:USERDOMAIN\$env:USERNAME auf $env:COMPUTERNAME." -ForegroundColor Green
 }
 
 # ============================================================================
 # HAUPTPROGRAMM
 # ============================================================================
 
-function Start-EplanUserCollector {
-    # Ausgabeverzeichnis zuerst anlegen, damit schon die ersten Log-Zeilen landen
+function Start-EplanArchiver {
     $OutDir = Split-Path $Config.LogPath
-    if (-not (Test-Path -LiteralPath $OutDir)) {
-        New-Item -Path $OutDir -ItemType Directory -Force | Out-Null
+    if (-not (Test-Path -LiteralPath $OutDir)) { New-Item -Path $OutDir -ItemType Directory -Force | Out-Null }
+
+    if ($SetSmtpPassword) { Save-SmtpPassword; return }
+
+    Write-LogMessage "EPLAN Archiver gestartet$(if ($Config.DryRun) { ' (DRY-RUN: keine Mails, keine Dateien)' })"
+
+    if ($TestMail) {
+        if (Initialize-Smtp) {
+            $Body = New-HtmlMail -Paragraphs @("Testmail des EPLAN Archivers.", "Server: $($Config.Smtp.Server):$($Config.Smtp.Port)")
+            [void](Invoke-Mail -To $TestMail -Subject "EPLAN Archiver - Testmail" -HtmlBody $Body -What "Testmail")
+        }
+        return
     }
 
-    Write-LogMessage "EPLAN Projekt-/Benutzerliste gestartet"
-    Write-LogMessage "  Suchpfad(e):   $($Config.SearchPath -join '; ')"
-    Write-LogMessage "  Ausnahmeliste: $($Config.ExclusionFile)"
-    Write-LogMessage "  Dry-Run:       $($Config.DryRun)"
+    if (-not $Config.SearchPath) { Write-LogMessage "Kein Suchpfad eingestellt (SearchPath)" "ERROR"; return }
+    Write-LogMessage "Suchpfade:   $($Config.SearchPath -join '; ')"
+    Write-LogMessage "Ausgenommen: $(if ($Config.ExcludePath) { $Config.ExcludePath -join '; ' } else { '-' })"
 
-    if (-not (Initialize-Directories)) {
-        Write-LogMessage "Initialisierung fehlgeschlagen. Abbruch." "ERROR"
+    # SMTP vor der (langen) Suche prüfen, damit Fehler sofort auffallen
+    if (-not $Config.DryRun -and -not (Initialize-Smtp)) {
+        Write-LogMessage "SMTP-Einstellungen unvollständig. Abbruch." "ERROR"
         return
     }
 
     $Script:SevenZipExe = Find-SevenZip
-    if ($Script:SevenZipExe) { Write-LogMessage "  7-Zip:         $($Script:SevenZipExe)" }
-    else { Write-LogMessage "7-Zip nicht gefunden - .zw1-Archive im 7z-Format können nicht gelesen werden" "WARN" }
+    if (-not $Script:SevenZipExe) { Write-LogMessage "7-Zip nicht gefunden - .zw1-Archive im 7z-Format können nicht gelesen werden" "WARN" }
 
-    $Exclusions = Read-Exclusions
-    $Excluded   = New-Object System.Collections.Generic.List[object]
+    $Projects = @(Find-EplanProjects)
+    Write-LogMessage "Gefunden: $($Projects.Count) Projekte/Archive"
 
-    $Projects = Find-EplanProjects -Exclusions $Exclusions -Excluded $Excluded
+    # CSV mit allen Projekten (Anhang der Übersichtsmail)
+    $Csv = $Projects | Sort-Object Email, Projekt |
+        Select-Object @{ n = 'E-Mail'; e = { $_.Email } }, Name, Projekt,
+                      @{ n = 'Letzte Änderung'; e = { Format-Date $_.Geaendert } }, Typ, Pfad, Hinweis
+    if (-not $Config.DryRun) {
+        $Csv | Export-Csv -Path $Config.CsvPath -Delimiter ';' -Encoding UTF8 -NoTypeInformation
+        Write-LogMessage "Liste erstellt: $($Config.CsvPath)"
+    }
 
-    $ByProject = New-ProjectUserList -Projects $Projects
-    $ByUser    = @(New-UserProjectList -ProjectRows $ByProject)
-    $ExclRows  = @($Excluded | Sort-Object 'Art', 'Projektname', 'Pfad')
+    $Sent = @(Send-UserMails -Projects $Projects)
 
-    Export-List -Rows $ByProject -Path $Config.CsvByProjectPath
-    Export-List -Rows $ByUser    -Path $Config.CsvByUserPath
-    Export-List -Rows $ExclRows  -Path $Config.CsvExcludedPath
+    if ($Config.Mail.OverviewTo) { Send-Overview -Projects $Projects -Sent $Sent }
+    else { Write-LogMessage "Keine Übersichtsmail (Mail.OverviewTo ist leer)" "WARN" }
 
     if ($Config.DryRun) {
         Write-Host ""
-        Write-Host "=== DRY-RUN: Projekte ===" -ForegroundColor Cyan
-        $ByProject | Format-Table 'Projektname', 'Letzter Bearbeiter', 'E-Mail', 'Letzte Änderung', 'Hinweis' -AutoSize | Out-String -Width 4096 | Write-Host
-        Write-Host "=== DRY-RUN: Benutzer ===" -ForegroundColor Cyan
-        $ByUser | Format-Table -AutoSize | Out-String -Width 4096 | Write-Host
-        if ($ExclRows) {
-            Write-Host "=== DRY-RUN: Ausgenommen ===" -ForegroundColor Cyan
-            $ExclRows | Format-Table -AutoSize | Out-String -Width 4096 | Write-Host
-        }
+        Write-Host "=== Mails an die Benutzer ===" -ForegroundColor Cyan
+        $Sent | Format-Table Email, Name, Anzahl -AutoSize | Out-String -Width 4096 | Write-Host
+        Write-Host "=== Alle Projekte ===" -ForegroundColor Cyan
+        $Csv | Format-Table 'E-Mail', Name, Projekt, 'Letzte Änderung', Hinweis -AutoSize | Out-String -Width 4096 | Write-Host
     }
 
-    $WithMail = @($Projects | Where-Object { $_.Info -and $_.Info.EditorEmail }).Count
-    Write-LogMessage "ZUSAMMENFASSUNG:"
-    Write-LogMessage "  Projekte gesamt:        $($Projects.Count)"
-    Write-LogMessage "  davon mit E-Mail:       $WithMail"
-    Write-LogMessage "  Eindeutige E-Mails:     $($ByUser.Count)"
-    Write-LogMessage "  Ausgenommen:            $($ExclRows.Count)"
-    if ($Config.DryRun) {
-        Write-LogMessage "Dies war ein DRY-RUN. Es wurden keine Listen geschrieben."
-    }
-    Write-LogMessage "EPLAN Projekt-/Benutzerliste beendet"
+    Write-LogMessage ("Fertig: $($Projects.Count) Projekte, $($Sent.Count) Benutzer, " +
+        "$(@($Sent | Where-Object { $_.Status -eq 'Gesendet' }).Count) Mails gesendet, " +
+        "$(@($Sent | Where-Object { $_.Status -like 'Fehler*' }).Count) Fehler")
 }
 
-Start-EplanUserCollector
+Start-EplanArchiver
 
 # ============================================================================
 # VERWENDUNG
 # ============================================================================
-#   Testlauf (nur Bildschirmausgabe, keine CSV-Dateien):
-#     .\EplanArchiver.ps1 -Pfad "J:\EPLAN\Projects" -DryRun
+# Einrichtung (einmalig):
+#   1. EplanArchiver.config.psd1 anpassen: SearchPath, ExcludePath, Smtp, Mail.OverviewTo
+#   2. SMTP-Passwort verschlüsselt speichern:
+#        .\EplanArchiver.ps1 -SetSmtpPassword
+#   3. SMTP prüfen:
+#        .\EplanArchiver.ps1 -TestMail "ich@firma.de"
 #
-#   Echter Lauf:
-#     .\EplanArchiver.ps1 -Pfad "J:\EPLAN\Projects"
+# Aufruf:
+#   .\EplanArchiver.ps1 -DryRun     nur anzeigen, was verschickt würde
+#   .\EplanArchiver.ps1             Mails an alle Benutzer + Übersichtsmail
 #
-#   Aus der Aufgabenplanung (mehrere Pfade mit ';' trennen):
-#     powershell.exe -ExecutionPolicy Bypass -File C:\powershell\EplanArchiver.ps1 -Pfad "J:\EPLAN\Projects;\\server\EPLAN"
+#   Suchpfade einmalig abweichend:
+#   .\EplanArchiver.ps1 -Pfad "F:\Eplan" -Ausnehmen "F:\Eplan\Projekte2025"
 #
-#   Mehrere Suchpfade, eigene Ausnahmeliste, anderes Ausgabeverzeichnis:
-#     .\EplanArchiver.ps1 -Pfad "J:\EPLAN\Projects","\\server\EPLAN" `
-#                         -ExclusionFile "C:\powershell\Ausnahmen.txt" `
-#                         -OutputPath "C:\Temp"
+# Probebetrieb: Mail.RedirectTo = 'ich@firma.de' -> alle Benutzer-Mails
+# kommen bei dir an (Betreff enthält den eigentlichen Empfänger).
 #
-# Ausnahmeliste:
-#   Standard ist EPLAN_Ausnahmen.txt neben dem Skript. Fehlt sie, wird beim
-#   ersten Lauf eine Vorlage mit Erklärung angelegt.
-#   - Zeilen mit \ oder /  -> Pfad (Ordner inkl. Unterordner wird übersprungen)
-#   - alle anderen Zeilen  -> Projektnummer (Vergleich mit dem Dateinamen)
-#   - Platzhalter * und ? sind erlaubt, # leitet einen Kommentar ein
-#
-# Ausgabe:
-#   EPLAN_Projekte_Benutzer.csv  - Projekt | Letzter Bearbeiter | E-Mail | ... (sortiert nach Projekt)
-#   EPLAN_Benutzer_Projekte.csv  - E-Mail | Name | Anzahl | Projekte (sortiert nach E-Mail)
-#   EPLAN_Ausgenommen.csv        - was durch die Ausnahmeliste übersprungen wurde
-#
-# Die E-Mail ist die des letzten Bearbeiters (Property-ID 3013); für den
-# Ersteller (ID 10020) speichert EPLAN nur die Kennung, keine E-Mail.
-#
-# .zw1-Archive sind 7z-Archive. Dafür wird 7-Zip benötigt (wird automatisch
-# unter "C:\Program Files\7-Zip" bzw. im PATH gesucht, sonst -SevenZipPath).
-# Es wird nur die ProjectInfo.xml in einen Temp-Ordner entpackt.
+# Die E-Mail ist die des letzten Bearbeiters (Property-ID 3013). Als "letzte
+# Änderung" zählt das Änderungsdatum aus der ProjectInfo.xml (ID 10023),
+# ersatzweise das Dateidatum. .zw1-Archive (7z) brauchen 7-Zip.
 #
 # Nur Lesezugriff auf die Projekte. PowerShell 5.1+.
 # ============================================================================
