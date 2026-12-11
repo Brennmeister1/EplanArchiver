@@ -1,3 +1,8 @@
 # SMTP-Passwort (verschlüsselt, nur für einen Benutzer/PC gültig)
 *.pwd
 *.log
+
+# EPLAN-Projekte / Beispieldaten nicht einchecken
+*.elk
+*.edb/
+*.zw1
