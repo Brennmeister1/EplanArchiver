@@ -36,8 +36,8 @@
         # Anmeldung. User leer = ohne Anmeldung senden (interner Relay).
         User     = ''
 
-        # Passwort - eine der beiden Varianten:
-        #  a) verschlüsselte Datei (empfohlen), anlegen mit: .\EplanArchiver.ps1 -SetSmtpPassword
+        # Passwort - eine der beiden Varianten (siehe README.md):
+        #  a) verschlüsselte Datei (empfohlen)
         PasswordFile = 'EplanArchiver.smtp.pwd'
         #  b) Klartext
         Password = ''
@@ -55,9 +55,9 @@
         Intro    = 'the following EPLAN projects were last edited by you. Please review them and delete any projects that are no longer needed.'
         Closing  = 'This is an automatically generated email.'
 
-        # Übersichtsmail mit allen Projekten an diese Adresse(n)
+        # Übersichtsmail mit allen Projekten an diese Adresse(n) (englisch)
         OverviewTo      = @('ich@example.com')
-        OverviewSubject = 'EPLAN-Projekte - Übersicht vom {Datum}'
+        OverviewSubject = 'EPLAN projects - overview {Date}'
 
         # PROBEBETRIEB: alle Benutzer-Mails an diese Adresse statt an die
         # Benutzer. Leer = Mails gehen an die Benutzer.

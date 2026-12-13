@@ -9,6 +9,7 @@
 #
 # Es werden KEINE Projekte verschoben, kopiert oder verändert (nur Lesezugriff).
 # Alle Einstellungen: EplanArchiver.config.psd1 neben dem Skript.
+# Anleitung und Doku: README.md
 #
 # Version: 3.0
 # ============================================================================
@@ -101,10 +102,10 @@ $Config = @{
         Closing         = 'This is an automatically generated email.'
         RedirectTo      = ''
         OverviewTo      = @()
-        OverviewSubject = 'EPLAN-Projekte - Übersicht vom {Datum}'
+        OverviewSubject = 'EPLAN projects - overview {Date}'
     } $Cfg.Mail
 
-    CsvPath = Join-Path $OutputPath "EPLAN_Projekte.csv"
+    CsvPath = Join-Path $OutputPath "EPLAN_Projects.csv"
     LogPath = Join-Path $OutputPath "EPLAN_Archiver.log"
 }
 $Config.Smtp.PasswordFile = Resolve-ScriptPath $Config.Smtp.PasswordFile
@@ -141,7 +142,7 @@ function Write-LogMessage {
 
 function Format-Date {
     param($Date)
-    if ($Date) { return $Date.ToString('dd.MM.yyyy HH:mm') }
+    if ($Date) { return $Date.ToString('yyyy-MM-dd HH:mm') }
     return ""
 }
 
@@ -185,7 +186,7 @@ function Get-PropValue {
 function Get-ProjectInfoFromText {
     param([string]$Text)
 
-    if ($Text -notmatch '<Property\b') { throw "Keine EPLAN-Properties in der Datei gefunden" }
+    if ($Text -notmatch '<Property\b') { throw "No EPLAN properties found in ProjectInfo.xml" }
 
     $Modified = Get-PropValue $Text $PropId.ModDate
     $ModDate  = $null
@@ -262,7 +263,7 @@ function Read-InfoFrom7z {
     param([string]$ArchivePath)
 
     if (-not $Script:SevenZipExe) {
-        throw "7z-Archiv, aber 7-Zip wurde nicht gefunden (SevenZipPath in der Einstellungsdatei angeben)"
+        throw "7z archive, but 7-Zip was not found (set SevenZipPath in the config file)"
     }
 
     $Tmp = Join-Path ([System.IO.Path]::GetTempPath()) "EPLAN_Info_$([guid]::NewGuid())"
@@ -272,7 +273,7 @@ function Read-InfoFrom7z {
         $Args7z = @('e', $ArchivePath, "-o$Tmp", '-y', '-r', '-bso0', '-bsp0') + $InfoFileNames
         $Err = & $Script:SevenZipExe @Args7z 2>&1
         if ($LASTEXITCODE -gt 1) {
-            throw "7-Zip Fehler ($LASTEXITCODE): $(($Err | Out-String).Trim())"
+            throw "7-Zip error ($LASTEXITCODE): $(($Err | Out-String).Trim())"
         }
 
         $XmlFile = Get-ChildItem -LiteralPath $Tmp -File | Select-Object -First 1
@@ -290,7 +291,7 @@ function Read-InfoFromArchive {
     switch (Get-ArchiveFormat $ArchivePath) {
         '7z'    { return Read-InfoFrom7z  $ArchivePath }
         'zip'   { return Read-InfoFromZip $ArchivePath }
-        default { throw "Unbekanntes Archivformat" }
+        default { throw "Unknown archive format" }
     }
 }
 
@@ -336,23 +337,23 @@ function Read-EplanProject {
     param([System.IO.FileInfo]$File)
 
     $Name = [System.IO.Path]::GetFileNameWithoutExtension($File.Name)
-    $Type = if ($File.Extension -eq '.zw1') { "Archiv" } else { "Projekt" }
+    $Type = if ($File.Extension -eq '.zw1') { "Archive" } else { "Project" }
     $P    = [PSCustomObject]@{
         Projekt = $Name; Typ = $Type; Pfad = $File.FullName
         Name = ""; Email = ""; Anmeldename = ""; Geaendert = $File.LastWriteTime; Hinweis = ""
     }
 
     try {
-        if ($Type -eq "Projekt") {
+        if ($Type -eq "Project") {
             $EdbDir  = Join-Path $File.Directory.FullName "$Name.edb"
             $XmlPath = $InfoFileNames | ForEach-Object { Join-Path $EdbDir $_ } |
                 Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-            if (-not $XmlPath) { throw "ProjectInfo.xml fehlt" }
+            if (-not $XmlPath) { throw "ProjectInfo.xml missing" }
             $Text = Read-InfoFile $XmlPath
         }
         else {
             $Text = Read-InfoFromArchive $File.FullName
-            if (-not $Text) { throw "ProjectInfo.xml fehlt im Archiv" }
+            if (-not $Text) { throw "ProjectInfo.xml missing in archive" }
         }
 
         $Info          = Get-ProjectInfoFromText $Text
@@ -360,7 +361,7 @@ function Read-EplanProject {
         $P.Email       = $Info.EditorEmail
         $P.Anmeldename = $Info.EditorLogin
         if ($Info.ModificationDate) { $P.Geaendert = $Info.ModificationDate }
-        if (-not $P.Email) { $P.Hinweis = "Keine E-Mail hinterlegt" }
+        if (-not $P.Email) { $P.Hinweis = "No email address in project" }
         Write-LogMessage "$Type '$Name': $($P.Name) <$($P.Email)>"
     }
     catch {
@@ -535,23 +536,23 @@ function Send-EplanMail {
     }
 }
 
-# Sendet oder protokolliert eine Mail. Liefert "Gesendet", "Fehler: ..." oder "Dry-Run".
+# Sendet oder protokolliert eine Mail. Liefert "Sent", "Error: ..." oder "Dry run" (Text für die Übersichtsmail).
 function Invoke-Mail {
     param([string[]]$To, [string]$Subject, [string]$HtmlBody, [string[]]$Attachments = @(), [string]$What)
 
     if ($Config.DryRun) {
         Write-LogMessage "[DRY-RUN] $What an $($To -join ', '): $Subject"
-        return "Dry-Run"
+        return "Dry run"
     }
     try {
         Send-EplanMail -To $To -Subject $Subject -HtmlBody $HtmlBody -Attachments $Attachments
         Write-LogMessage "$What gesendet an $($To -join ', ')"
-        return "Gesendet"
+        return "Sent"
     }
     catch {
         $Err = Get-ErrorText $_.Exception
         Write-LogMessage "$What an $($To -join ', ') fehlgeschlagen: $Err" "ERROR"
-        return "Fehler: $Err"
+        return "Error: $Err"
     }
 }
 
@@ -572,10 +573,9 @@ function Send-UserMails {
         $Values = @{ Name = $Name; Count = $List.Count; Date = $Today.ToString('yyyy-MM-dd')
                      Anzahl = $List.Count; Datum = $Today.ToString('dd.MM.yyyy') }
 
-        # Die Mail an die Benutzer ist englisch (Tabellenkopf, Typ, Datum im ISO-Format)
+        # Mails sind englisch (Tabellenkopf, Typ, Datum im ISO-Format)
         $Rows  = @(foreach ($P in $List) {
-            $Type = if ($P.Typ -eq 'Archiv') { 'Archive' } else { 'Project' }
-            , @($P.Projekt, $P.Geaendert.ToString('yyyy-MM-dd HH:mm'), $Type, $P.Pfad)
+            , @($P.Projekt, (Format-Date $P.Geaendert), $P.Typ, $P.Pfad)
         })
         $Table = New-HtmlTable -Header 'Project', 'Last modified', 'Type', 'Path' -Rows $Rows
         $Body  = New-HtmlMail -Paragraphs @(
@@ -586,7 +586,7 @@ function Send-UserMails {
 
         if (-not (Test-MailAddress $G.Name)) {
             Write-LogMessage "Ungültige E-Mail-Adresse '$($G.Name)' - keine Mail" "WARN"
-            $Status = "Ungültige Adresse"
+            $Status = "Invalid address"
         }
         elseif ($Redirect) {
             $Status = Invoke-Mail -To $Redirect -Subject "[TEST an $($G.Name)] $Subject" -HtmlBody $Body -What "Mail ($($List.Count) Projekte)"
@@ -603,23 +603,25 @@ function Send-UserMails {
 function Send-Overview {
     param($Projects, $Sent)
 
-    $Values = @{ Datum = (Get-Date).ToString('dd.MM.yyyy'); Anzahl = @($Projects).Count }
+    $Today  = Get-Date
+    $Values = @{ Count = @($Projects).Count; Date = $Today.ToString('yyyy-MM-dd')
+                 Anzahl = @($Projects).Count; Datum = $Today.ToString('dd.MM.yyyy') }
 
     $SentRows = @(foreach ($R in $Sent) { , @($R.Email, $R.Name, $R.Anzahl, $R.Status) })
     $ProjRows = @(foreach ($P in ($Projects | Sort-Object { if ($_.Email) { 0 } else { 1 } }, Email, Projekt)) {
-        , @($(if ($P.Email) { $P.Email } else { '(keine)' }), $P.Name, $P.Projekt, (Format-Date $P.Geaendert), $P.Typ, $P.Pfad, $P.Hinweis)
+        , @($(if ($P.Email) { $P.Email } else { '(none)' }), $P.Name, $P.Projekt, (Format-Date $P.Geaendert), $P.Typ, $P.Pfad, $P.Hinweis)
     })
 
-    $Table = "<h3>Mails an die Benutzer</h3>" +
-             (New-HtmlTable -Header 'E-Mail', 'Name', 'Projekte', 'Status' -Rows $SentRows) +
-             "<h3>Alle Projekte</h3>" +
-             (New-HtmlTable -Header 'E-Mail', 'Name', 'Projekt', 'Letzte Änderung', 'Typ', 'Pfad', 'Hinweis' -Rows $ProjRows)
+    $Table = "<h3>Emails to users</h3>" +
+             (New-HtmlTable -Header 'Email', 'Name', 'Projects', 'Status' -Rows $SentRows) +
+             "<h3>All projects</h3>" +
+             (New-HtmlTable -Header 'Email', 'Name', 'Project', 'Last modified', 'Type', 'Path', 'Note' -Rows $ProjRows)
 
     $Body = New-HtmlMail -Paragraphs @(
-        ("Durchsucht: $($Config.SearchPath -join '; ')" +
-         $(if ($Config.ExcludePath) { "`nAusgenommen: $($Config.ExcludePath -join '; ')" } else { "" })),
-        "Projekte: $(@($Projects).Count), Benutzer: $(@($Sent).Count), ohne E-Mail: $(@($Projects | Where-Object { -not $_.Email }).Count)"
-    ) -TableHtml $Table -Footer "Liste auch als CSV im Anhang."
+        ("Searched: $($Config.SearchPath -join '; ')" +
+         $(if ($Config.ExcludePath) { "`nExcluded: $($Config.ExcludePath -join '; ')" } else { "" })),
+        "Projects: $(@($Projects).Count), users: $(@($Sent).Count), without email address: $(@($Projects | Where-Object { -not $_.Email }).Count)"
+    ) -TableHtml $Table -Footer "The full list is attached as a CSV file."
 
     [void](Invoke-Mail -To $Config.Mail.OverviewTo -Subject (Format-MailText $Config.Mail.OverviewSubject $Values) `
         -HtmlBody $Body -Attachments @($Config.CsvPath) -What "Übersicht")
@@ -674,8 +676,9 @@ function Start-EplanArchiver {
 
     # CSV mit allen Projekten (Anhang der Übersichtsmail)
     $Csv = $Projects | Sort-Object Email, Projekt |
-        Select-Object @{ n = 'E-Mail'; e = { $_.Email } }, Name, Projekt,
-                      @{ n = 'Letzte Änderung'; e = { Format-Date $_.Geaendert } }, Typ, Pfad, Hinweis
+        Select-Object @{ n = 'Email'; e = { $_.Email } }, Name, @{ n = 'Project'; e = { $_.Projekt } },
+                      @{ n = 'Last modified'; e = { Format-Date $_.Geaendert } },
+                      @{ n = 'Type'; e = { $_.Typ } }, @{ n = 'Path'; e = { $_.Pfad } }, @{ n = 'Note'; e = { $_.Hinweis } }
     if (-not $Config.DryRun) {
         $Csv | Export-Csv -Path $Config.CsvPath -Delimiter ';' -Encoding UTF8 -NoTypeInformation
         Write-LogMessage "Liste erstellt: $($Config.CsvPath)"
@@ -691,39 +694,21 @@ function Start-EplanArchiver {
         Write-Host "=== Mails an die Benutzer ===" -ForegroundColor Cyan
         $Sent | Format-Table Email, Name, Anzahl -AutoSize | Out-String -Width 4096 | Write-Host
         Write-Host "=== Alle Projekte ===" -ForegroundColor Cyan
-        $Csv | Format-Table 'E-Mail', Name, Projekt, 'Letzte Änderung', Hinweis -AutoSize | Out-String -Width 4096 | Write-Host
+        $Csv | Format-Table Email, Name, Project, 'Last modified', Note -AutoSize | Out-String -Width 4096 | Write-Host
     }
 
     Write-LogMessage ("Fertig: $($Projects.Count) Projekte, $($Sent.Count) Benutzer, " +
-        "$(@($Sent | Where-Object { $_.Status -eq 'Gesendet' }).Count) Mails gesendet, " +
-        "$(@($Sent | Where-Object { $_.Status -like 'Fehler*' }).Count) Fehler")
+        "$(@($Sent | Where-Object { $_.Status -eq 'Sent' }).Count) Mails gesendet, " +
+        "$(@($Sent | Where-Object { $_.Status -like 'Error*' }).Count) Fehler")
 }
 
 Start-EplanArchiver
 
 # ============================================================================
-# VERWENDUNG
+# VERWENDUNG  (ausführlich: README.md)
 # ============================================================================
-# Einrichtung (einmalig):
-#   1. EplanArchiver.config.psd1 anpassen: SearchPath, ExcludePath, Smtp, Mail.OverviewTo
-#   2. SMTP-Passwort verschlüsselt speichern:
-#        .\EplanArchiver.ps1 -SetSmtpPassword
-#   3. SMTP prüfen:
-#        .\EplanArchiver.ps1 -TestMail "ich@firma.de"
-#
-# Aufruf:
-#   .\EplanArchiver.ps1 -DryRun     nur anzeigen, was verschickt würde
-#   .\EplanArchiver.ps1             Mails an alle Benutzer + Übersichtsmail
-#
-#   Suchpfade einmalig abweichend:
-#   .\EplanArchiver.ps1 -Pfad "F:\Eplan" -Ausnehmen "F:\Eplan\Projekte2025"
-#
-# Probebetrieb: Mail.RedirectTo = 'ich@firma.de' -> alle Benutzer-Mails
-# kommen bei dir an (Betreff enthält den eigentlichen Empfänger).
-#
-# Die E-Mail ist die des letzten Bearbeiters (Property-ID 3013). Als "letzte
-# Änderung" zählt das Änderungsdatum aus der ProjectInfo.xml (ID 10023),
-# ersatzweise das Dateidatum. .zw1-Archive (7z) brauchen 7-Zip.
-#
-# Nur Lesezugriff auf die Projekte. PowerShell 5.1+.
+#   .\EplanArchiver.ps1 -SetSmtpPassword        SMTP-Passwort verschlüsselt speichern
+#   .\EplanArchiver.ps1 -TestMail "ich@firma.de" SMTP-Zugang prüfen
+#   .\EplanArchiver.ps1 -DryRun                  nur anzeigen, was verschickt würde
+#   .\EplanArchiver.ps1                          Mails an alle Benutzer + Übersicht
 # ============================================================================
