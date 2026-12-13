@@ -95,10 +95,10 @@ $Config = @{
     } $Cfg.Smtp
 
     Mail = Merge-Section @{
-        Subject         = 'Ihre EPLAN-Projekte ({Anzahl})'
-        Greeting        = 'Hallo {Name},'
-        Intro           = 'folgende EPLAN-Projekte wurden zuletzt von Ihnen bearbeitet:'
-        Closing         = 'Diese E-Mail wurde automatisch erstellt.'
+        Subject         = 'Please review your EPLAN projects ({Count})'
+        Greeting        = 'Hello {Name},'
+        Intro           = 'the following EPLAN projects were last edited by you. Please review them and delete any projects that are no longer needed.'
+        Closing         = 'This is an automatically generated email.'
         RedirectTo      = ''
         OverviewTo      = @()
         OverviewSubject = 'EPLAN-Projekte - Übersicht vom {Datum}'
@@ -568,10 +568,16 @@ function Send-UserMails {
         $List   = @($G.Group | Sort-Object Projekt, Pfad)
         $Name   = ($List | Where-Object { $_.Name } | Select-Object -First 1).Name
         if (-not $Name) { $Name = $G.Name }
-        $Values = @{ Name = $Name; Anzahl = $List.Count; Datum = (Get-Date).ToString('dd.MM.yyyy') }
+        $Today  = Get-Date
+        $Values = @{ Name = $Name; Count = $List.Count; Date = $Today.ToString('yyyy-MM-dd')
+                     Anzahl = $List.Count; Datum = $Today.ToString('dd.MM.yyyy') }
 
-        $Rows  = @(foreach ($P in $List) { , @($P.Projekt, (Format-Date $P.Geaendert), $P.Typ, $P.Pfad) })
-        $Table = New-HtmlTable -Header 'Projekt', 'Letzte Änderung', 'Typ', 'Pfad' -Rows $Rows
+        # Die Mail an die Benutzer ist englisch (Tabellenkopf, Typ, Datum im ISO-Format)
+        $Rows  = @(foreach ($P in $List) {
+            $Type = if ($P.Typ -eq 'Archiv') { 'Archive' } else { 'Project' }
+            , @($P.Projekt, $P.Geaendert.ToString('yyyy-MM-dd HH:mm'), $Type, $P.Pfad)
+        })
+        $Table = New-HtmlTable -Header 'Project', 'Last modified', 'Type', 'Path' -Rows $Rows
         $Body  = New-HtmlMail -Paragraphs @(
                      (Format-MailText $Config.Mail.Greeting $Values),
                      (Format-MailText $Config.Mail.Intro $Values)

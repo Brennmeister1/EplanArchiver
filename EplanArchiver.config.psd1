@@ -46,13 +46,14 @@
     # ------------------------------------------------------------------------
     # E-MAILS
     # ------------------------------------------------------------------------
-    # Platzhalter: {Name} = Benutzer, {Anzahl} = Anzahl Projekte, {Datum} = heute
+    # Platzhalter: {Name} = Benutzer, {Count} = Anzahl Projekte, {Date} = heute (2026-12-31)
+    #              (deutsch auch {Anzahl} und {Datum} = 31.12.2026)
     Mail = @{
-        # Mail an jeden Benutzer mit seinen Projekten
-        Subject  = 'Ihre EPLAN-Projekte ({Anzahl})'
-        Greeting = 'Hallo {Name},'
-        Intro    = 'folgende EPLAN-Projekte wurden zuletzt von Ihnen bearbeitet:'
-        Closing  = 'Diese E-Mail wurde automatisch erstellt.'
+        # Mail an jeden Benutzer mit seinen Projekten (englisch)
+        Subject  = 'Please review your EPLAN projects ({Count})'
+        Greeting = 'Hello {Name},'
+        Intro    = 'the following EPLAN projects were last edited by you. Please review them and delete any projects that are no longer needed.'
+        Closing  = 'This is an automatically generated email.'
 
         # Übersichtsmail mit allen Projekten an diese Adresse(n)
         OverviewTo      = @('ich@example.com')
